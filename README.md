@@ -51,7 +51,28 @@ A WordPress plugin that creates configurable XML attachments from Gravity Forms 
    - The third column adapts: a field picker for *Form field*, a text input for *Fixed text* / *Generated reference*, nothing for the rest
 5. **Save Changes**
 
+## Known limitation
+
+Attachments are deleted when the request that sends the notification ends. If an SMTP plugin **queues** mail for later delivery (e.g. a background email queue), the file will be gone by the time the queued message is sent. Send notifications synchronously when using this plugin.
+
 ## Changelog
+
+### 1.1.1
+
+- Security: form titles are escaped in admin warning notices (WordPress prints those as raw HTML, and titles can be edited by non-administrators)
+- Security: attachment files are created exclusively (`x` mode) and set to `0600` before any submission data is written
+- Fixed: invalid UTF-8 and the non-characters U+FFFE/U+FFFF no longer produce malformed XML
+- Fixed: mapping the parent ID of a multi-input field (checkboxes, name, address) now outputs the combined value instead of an empty element and a spurious log entry
+- Fixed: notifications with numeric-looking IDs now show as ticked on the settings screen (previously they appeared unticked and were dropped on the next save)
+- Fixed: the "Settings saved." confirmation is now displayed
+- Fixed: mapping rows with invalid element names or no field selected raise a warning instead of disappearing silently; field selection is now required in the browser
+- Fixed: truncated settings saves are also detected when the cut falls inside the last mapping row (end-of-section sentinel)
+- Fixed: activation via WP-CLI or network activation skipped setup; the cleanup cron is now also scheduled on load if missing
+- Fixed: translations load on `init` (avoids WordPress 6.7+ "loaded too early" notices)
+- Fixed: the per-request XML cache is keyed by form and entry, not entry alone
+- Fixed: uninstall cleans every site on multisite
+- Performance: field choices are computed once per form on the settings screen; display-only fields (HTML, section, page) are no longer offered; the cleanup cron no longer creates uploads date folders
+- Accessibility: each form section is a labelled group; the help button has an accessible name; tooltips stay open while hovered, no longer close when clicked, and dismiss with Escape from anywhere (WCAG 1.4.13); the root element field has a format hint linked via `aria-describedby`
 
 ### 1.1.0
 

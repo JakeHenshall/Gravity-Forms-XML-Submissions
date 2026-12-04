@@ -3,7 +3,7 @@
  * Standalone functional harness for GFXS_Plugin (no WordPress, no Gravity Forms).
  *
  * Stubs the WP/GF API surface, loads the plugin, and asserts the behaviours
- * fixed in 1.1.0. Run: php tests-tmp/run-tests.php
+ * fixed in 1.1.0. Run: php tests/run-tests.php
  */
 
 error_reporting( E_ALL );
@@ -144,12 +144,24 @@ function register_setting( $group, $name, $args = array() ) {
 function wp_date( $fmt, $ts ) {
 	return gmdate( $fmt, $ts );
 }
+function _n( $single, $plural, $n, $d = null ) {
+	return 1 === (int) $n ? $single : $plural;
+}
 function number_format_i18n( $num ) {
 	return number_format( (float) $num );
 }
 
 // Gravity Forms stubs.
 class GFAPI {
+	public static function get_field( $form, $id ) {
+		foreach ( $form['fields'] as $field ) {
+			if ( (string) $field->id === (string) $id ) {
+				return $field;
+			}
+		}
+		return false;
+	}
+
 	public static function get_forms( $active = true, $trash = false ) {
 		$out = array();
 		foreach ( $GLOBALS['gfxs_forms'] as $form ) {
@@ -160,6 +172,25 @@ class GFAPI {
 			}
 		}
 		return $out;
+	}
+}
+class GF_Field_Stub {
+	public $id;
+	public $label;
+	public $inputs;
+	public function __construct( $id, $label, $inputs ) {
+		$this->id     = $id;
+		$this->label  = $label;
+		$this->inputs = $inputs;
+	}
+	public function get_value_export( $entry, $input_id = '' ) {
+		$values = array();
+		foreach ( $this->inputs as $input ) {
+			if ( '' !== ( $entry[ $input['id'] ] ?? '' ) ) {
+				$values[] = $entry[ $input['id'] ];
+			}
+		}
+		return implode( ', ', $values );
 	}
 }
 class GFCommon {
@@ -346,6 +377,7 @@ $input_emptied = array(
 			'notifications'      => array( 'abc123' ),
 			'expected_mappings'  => '0',
 			'mappings'           => array(),
+			'complete'           => '1',
 		),
 	),
 );
@@ -416,6 +448,7 @@ $input_ok = array(
 			'mappings'          => array(
 				array( 'element' => 'only_row', 'source' => 'entry_id', 'value' => '' ),
 			),
+			'complete'          => '1',
 		),
 	),
 );
@@ -583,6 +616,133 @@ expect( is_file( $fresh ), 'fresh files survive cleanup' );
 expect( is_file( $path ), 'request attachment still present before shutdown' );
 $plugin->remove_temporary_files();
 expect( ! is_file( $path ), 'shutdown removes tracked files' );
+
+// --- 10. Settings-error messages escape form titles (raw HTML output) ----------
+
+reset_state();
+$xss_form          = make_form( 1 );
+$xss_form['title'] = '<img src=x onerror=alert(1)>';
+$GLOBALS['gfxs_forms'] = array( $xss_form );
+$plugin->sanitise_settings(
+	array(
+		'forms' => array(
+			1 => array( 'enabled' => '1', 'root' => 'bad name', 'expected_mappings' => '0', 'complete' => '1' ),
+		),
+	)
+);
+$messages = implode( ' ', array_column( $GLOBALS['gfxs_settings_errors'], 1 ) );
+expect( '' !== $messages && false === strpos( $messages, '<img' ), 'form titles are escaped in settings-error messages' );
+
+// --- 11. Missing end-of-section sentinel is treated as truncation -------------
+
+reset_state();
+$GLOBALS['gfxs_forms']  = array( make_form( 1 ) );
+$GLOBALS['gfxs_option'] = array(
+	'forms' => array(
+		1 => array(
+			'enabled'       => true,
+			'root'          => 'submission',
+			'notifications' => array( 'abc123' ),
+			'mappings'      => array( array( 'element' => 'kept', 'source' => 'entry_id', 'value' => '' ) ),
+		),
+	),
+);
+$result = $plugin->sanitise_settings(
+	array(
+		'forms' => array(
+			// Counter and the single row arrived, but the cut came before
+			// the row's remaining inputs and the sentinel.
+			1 => array(
+				'expected_mappings' => '1',
+				'mappings'          => array( array( 'element' => 'kept' ) ),
+			),
+		),
+	)
+);
+expect( 'kept' === ( $result['forms'][1]['mappings'][0]['element'] ?? '' ) && true === $result['forms'][1]['enabled'], 'missing sentinel preserves stored config' );
+
+// --- 12. Invalid mapping rows produce a warning instead of vanishing ----------
+
+reset_state();
+$GLOBALS['gfxs_forms'] = array( make_form( 1 ) );
+$result                = $plugin->sanitise_settings(
+	array(
+		'forms' => array(
+			1 => array(
+				'root'              => 'submission',
+				'expected_mappings' => '2',
+				'complete'          => '1',
+				'mappings'          => array(
+					array( 'element' => 'first name', 'source' => 'entry_id' ),
+					array( 'element' => 'ok', 'source' => 'field', 'field_value' => '' ),
+				),
+			),
+		),
+	)
+);
+$codes = array_column( $GLOBALS['gfxs_settings_errors'], 0 );
+expect( array() === $result['forms'][1]['mappings'] && in_array( 'gfxs_invalid_mappings_1', $codes, true ), 'dropped invalid mapping rows raise a warning' );
+
+// --- 13. Numeric-looking notification IDs are accepted ------------------------
+
+reset_state();
+$numeric_form                  = make_form( 1 );
+$numeric_form['notifications'] = array( 1234567890123 => array( 'name' => 'Numeric' ) );
+$GLOBALS['gfxs_forms']         = array( $numeric_form );
+$result                        = $plugin->sanitise_settings(
+	array( 'forms' => array( 1 => array( 'notifications' => array( '1234567890123' ), 'expected_mappings' => '0', 'complete' => '1' ) ) )
+);
+expect( array( '1234567890123' ) === $result['forms'][1]['notifications'], 'numeric-looking notification IDs are saved' );
+
+// --- 14. Invalid UTF-8 and U+FFFE produce well-formed XML ---------------------
+
+reset_state();
+$GLOBALS['gfxs_forms']  = array( make_form( 1, array( 1 => 'Message' ) ) );
+$GLOBALS['gfxs_option'] = array(
+	'forms' => array(
+		1 => array(
+			'enabled'       => true,
+			'root'          => 'submission',
+			'notifications' => array( 'abc123' ),
+			'mappings'      => array( array( 'element' => 'message', 'source' => 'field', 'value' => '1' ) ),
+		),
+	),
+);
+$bad_entry = array( 'id' => 101, '1' => "ok\xC3\x28bad\xEF\xBF\xBEend", 'date_created' => '2026-08-22 10:00:00' );
+$value     = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $GLOBALS['gfxs_forms'][0], $bad_entry );
+$doc       = new DOMDocument();
+expect( ! empty( $value['attachments'][0] ) && true === @$doc->loadXML( file_get_contents( $value['attachments'][0] ) ), 'invalid UTF-8 / U+FFFE input still yields well-formed XML' );
+
+// --- 15. Parent ID of a multi-input field combines its sub-inputs -------------
+
+reset_state();
+$multi_form             = make_form( 1 );
+$multi_form['fields'][] = new GF_Field_Stub( 3, 'Interests', array( array( 'id' => '3.1', 'label' => 'A' ), array( 'id' => '3.2', 'label' => 'B' ) ) );
+$GLOBALS['gfxs_forms']  = array( $multi_form );
+$GLOBALS['gfxs_option'] = array(
+	'forms' => array(
+		1 => array(
+			'enabled'       => true,
+			'root'          => 'submission',
+			'notifications' => array( 'abc123' ),
+			'mappings'      => array( array( 'element' => 'interests', 'source' => 'field', 'value' => '3' ) ),
+		),
+	),
+);
+$value = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $multi_form, array( 'id' => 102, '3.1' => 'Cats', '3.2' => 'Dogs' ) );
+$xml   = file_get_contents( $value['attachments'][0] ?? '' );
+expect( false !== strpos( (string) $xml, '<interests>Cats, Dogs</interests>' ) && empty( $GLOBALS['gfxs_logs'] ), 'multi-input parent field resolves to combined value' );
+
+// --- 16. Same entry ID on two forms does not share a cached file -------------
+
+$GLOBALS['gfxs_option']['forms'][2] = $GLOBALS['gfxs_option']['forms'][1];
+$GLOBALS['gfxs_option']['forms'][2]['mappings'] = array( array( 'element' => 'title', 'source' => 'form_title', 'value' => '' ) );
+$form_two = make_form( 2 );
+$value_a  = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $multi_form, array( 'id' => 0 ) );
+$value_b  = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $form_two, array( 'id' => 0 ) );
+expect( ( $value_a['attachments'][0] ?? 'a' ) !== ( $value_b['attachments'][0] ?? 'a' ), 'cache is keyed per form, not just entry ID' );
+
+$plugin->remove_temporary_files();
 
 echo "\n{$checks} checks, " . count( $failures ) . " failures\n";
 exit( $failures ? 1 : 0 );
