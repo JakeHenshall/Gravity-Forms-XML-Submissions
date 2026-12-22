@@ -118,6 +118,7 @@ function esc_js( $s ) {
 	return addslashes( (string) $s );
 }
 function esc_html( $s ) {
+	$GLOBALS['gfxs_escaped'][ (string) $s ] = ( $GLOBALS['gfxs_escaped'][ (string) $s ] ?? 0 ) + 1;
 	return htmlspecialchars( (string) $s, ENT_QUOTES );
 }
 function esc_attr( $s ) {
@@ -138,6 +139,11 @@ function submit_button() {
 function checked( $a, $b = true, $echo = true ) {
 }
 function selected( $a, $b = true, $echo = true ) {
+	$result = (string) $a === (string) $b ? " selected='selected'" : '';
+	if ( $echo ) {
+		echo $result;
+	}
+	return $result;
 }
 function register_setting( $group, $name, $args = array() ) {
 }
@@ -741,6 +747,58 @@ $form_two = make_form( 2 );
 $value_a  = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $multi_form, array( 'id' => 0 ) );
 $value_b  = do_hook( 'gform_notification', array( 'id' => 'abc123' ), $form_two, array( 'id' => 0 ) );
 expect( ( $value_a['attachments'][0] ?? 'a' ) !== ( $value_b['attachments'][0] ?? 'a' ), 'cache is keyed per form, not just entry ID' );
+
+// --- 17. Field dropdowns: correct options, escaped once per form ---------------
+
+reset_state();
+$select_form             = make_form( 1, array( 1 => 'First & <b>last</b>', 2 => 'Email', 12 => 'Phone' ) );
+$select_form['fields'][] = new GF_Field_Stub( 3, 'Interests', array( array( 'id' => '3.1', 'label' => 'A' ), array( 'id' => '3.2', 'label' => 'B' ) ) );
+$select_maps             = array();
+foreach ( array( '1', '2', '12', '3', '3.2', '99' ) as $index => $field_id ) {
+	$select_maps[] = array( 'element' => "el_{$index}", 'source' => 'field', 'value' => $field_id );
+}
+$select_maps[]          = array( 'element' => 'ref', 'source' => 'reference', 'value' => 'APP-' );
+$GLOBALS['gfxs_forms']  = array( $select_form );
+$GLOBALS['gfxs_option'] = array(
+	'forms' => array(
+		1 => array( 'enabled' => true, 'root' => 'submission', 'notifications' => array( 'abc123' ), 'mappings' => $select_maps ),
+	),
+);
+$GLOBALS['gfxs_escaped'] = array();
+
+ob_start();
+$plugin->render_settings_page();
+$page = new DOMDocument();
+@$page->loadHTML( '<?xml encoding="UTF-8">' . ob_get_clean() );
+
+$rendered_selected = array();
+$rendered_options  = array();
+foreach ( ( new DOMXPath( $page ) )->query( '//tbody//select[@class="gfxs-field-value"]' ) as $row_index => $select ) {
+	$rendered_selected[ $row_index ] = array();
+	$rendered_options[ $row_index ]  = array();
+	foreach ( $select->getElementsByTagName( 'option' ) as $option ) {
+		$rendered_options[ $row_index ][ $option->getAttribute( 'value' ) ] = $option->textContent;
+		if ( $option->hasAttribute( 'selected' ) ) {
+			$rendered_selected[ $row_index ][] = $option->getAttribute( 'value' );
+		}
+	}
+}
+expect(
+	array( array( '1' ), array( '2' ), array( '12' ), array( '3' ), array( '3.2' ), array( '99' ), array() ) === $rendered_selected,
+	'each mapping row selects only its own saved field'
+);
+$expected_options = array(
+	''    => 'Select a field',
+	'1'   => '1 — First & <b>last</b>',
+	'2'   => '2 — Email',
+	'12'  => '12 — Phone',
+	'3'   => '3 — Interests',
+	'3.1' => '3.1 — Interests — A',
+	'3.2' => '3.2 — Interests — B',
+);
+expect( $expected_options === $rendered_options[0] && $expected_options === $rendered_options[6], 'every row lists all form fields, in order, with labels escaped' );
+expect( '99 — Unavailable field' === ( $rendered_options[5]['99'] ?? '' ), 'a deleted field stays visible as unavailable' );
+expect( ( $GLOBALS['gfxs_escaped']['12 — Phone'] ?? 0 ) <= 2, 'field options are built once per form, not once per mapping row' );
 
 $plugin->remove_temporary_files();
 

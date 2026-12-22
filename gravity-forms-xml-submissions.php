@@ -710,6 +710,7 @@ final class GFXS_Plugin {
 		$notifications = (array) ( $config['notifications'] ?? array() );
 		$mappings      = (array) ( $config['mappings'] ?? array() );
 		$fields        = $this->get_field_choices( $form );
+		$options       = $this->get_field_options( $fields );
 		$title_id      = 'gfxs-form-title-' . $form_id;
 		$root_hint_id  = 'gfxs-root-hint-' . $form_id;
 		?>
@@ -779,7 +780,7 @@ final class GFXS_Plugin {
 						</thead>
 						<tbody data-next-index="<?php echo esc_attr( count( $mappings ) ); ?>">
 							<?php foreach ( $mappings as $index => $mapping ) : ?>
-								<?php $this->render_mapping_row( $name_prefix, absint( $index ), (array) $mapping, $fields ); ?>
+								<?php $this->render_mapping_row( $name_prefix, absint( $index ), (array) $mapping, $fields, $options ); ?>
 							<?php endforeach; ?>
 						</tbody>
 					</table>
@@ -806,13 +807,18 @@ final class GFXS_Plugin {
 	/**
 	 * @param array<string, string> $mapping Mapping configuration.
 	 * @param array<string, string> $fields  Field choices for the form.
+	 * @param array<string, string> $options Escaped option markup from get_field_options().
 	 */
-	private function render_mapping_row( string $name_prefix, int $index, array $mapping, array $fields ): void {
+	private function render_mapping_row( string $name_prefix, int $index, array $mapping, array $fields, array $options ): void {
 		$row_name  = $name_prefix . '[mappings][' . $index . ']';
 		$source    = (string) ( $mapping['source'] ?? '' );
 		$value     = (string) ( $mapping['value'] ?? '' );
 		$is_field  = 'field' === $source;
 		$uses_text = in_array( $source, array( 'fixed', 'reference' ), true );
+
+		if ( isset( $fields[ $value ] ) ) {
+			$options[ $value ] = $this->get_field_option( $value, $fields[ $value ], true );
+		}
 		?>
 		<tr>
 			<td>
@@ -831,9 +837,7 @@ final class GFXS_Plugin {
 					<?php if ( $is_field && '' !== $value && ! array_key_exists( $value, $fields ) ) : ?>
 						<option value="<?php echo esc_attr( $value ); ?>" selected><?php echo esc_html( $value . ' — ' . __( 'Unavailable field', 'gravity-forms-xml-submissions' ) ); ?></option>
 					<?php endif; ?>
-					<?php foreach ( $fields as $field_id => $label ) : ?>
-						<option value="<?php echo esc_attr( $field_id ); ?>" <?php selected( $value, $field_id ); ?>><?php echo esc_html( $field_id . ' — ' . $label ); ?></option>
-					<?php endforeach; ?>
+					<?php echo implode( "\n", $options ); // Escaped in get_field_option(). ?>
 				</select>
 				<input class="gfxs-text-value" name="<?php echo esc_attr( $row_name ); ?>[text_value]" type="text" value="<?php echo esc_attr( $value ); ?>" aria-label="<?php echo esc_attr__( 'Fixed text or reference prefix', 'gravity-forms-xml-submissions' ); ?>" <?php echo $uses_text ? '' : 'hidden disabled'; ?>>
 			</td>
@@ -1204,6 +1208,32 @@ final class GFXS_Plugin {
 		}
 
 		return $choices;
+	}
+
+	/**
+	 * Unselected option markup for every field, built once per form: escaping
+	 * the whole list again for each mapping row dominated the settings screen.
+	 *
+	 * @param array<string, string> $fields Field choices for the form.
+	 * @return array<string, string> Escaped markup keyed by field ID.
+	 */
+	private function get_field_options( array $fields ): array {
+		$options = array();
+
+		foreach ( $fields as $field_id => $label ) {
+			$options[ $field_id ] = $this->get_field_option( (string) $field_id, $label, false );
+		}
+
+		return $options;
+	}
+
+	private function get_field_option( string $field_id, string $label, bool $is_selected ): string {
+		return sprintf(
+			'<option value="%1$s" %2$s>%3$s</option>',
+			esc_attr( $field_id ),
+			selected( $is_selected, true, false ),
+			esc_html( $field_id . ' — ' . $label )
+		);
 	}
 
 	/**
