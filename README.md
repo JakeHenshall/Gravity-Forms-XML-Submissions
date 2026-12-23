@@ -4,10 +4,10 @@ A WordPress plugin that creates configurable XML attachments from Gravity Forms 
 
 ## Features
 
-- Per-form configuration on a dedicated settings screen (under **Forms → Settings → XML Submissions**)
+- Per-form configuration on a dedicated settings screen (under **Forms → XML Submissions**)
 - Choose exactly which notifications receive the XML attachment
 - Map XML elements to values from six sources:
-  - **Form field** — any field or sub-field ID on the form
+  - **Form field** — any field or sub-field ID on the form. Multi-input fields (such as name, checkboxes, product or consent) and list fields are written as readable text; multi-select values keep Gravity Forms' JSON format
   - **Fixed text** — a constant string
   - **Entry ID** — the Gravity Forms entry ID
   - **Generated reference** — a text prefix + entry ID (e.g. `APP-1042`)
@@ -22,10 +22,10 @@ A WordPress plugin that creates configurable XML attachments from Gravity Forms 
   - `.htaccess` denies all web access (Apache); `index.html` prevents listing on other servers
   - Files are created with `0600` permissions and unpredictable names
 - Files are deleted at the end of the request that generated them
-- An hourly WP-Cron sweep removes any files left behind by a crashed request
+- An hourly WP-Cron sweep removes any files left behind by a crashed request, even while Gravity Forms is inactive; deactivating the plugin removes them all
 - Settings are stored **without autoloading**, so they don't load on every frontend request
-- All settings input is whitelisted and validated against the forms, notifications, and fields that actually exist
-- Configurations for forms missing from a settings save (truncated POST, race with form creation) are preserved rather than wiped
+- All settings input is whitelisted: forms and notifications must exist, and element names, value sources and field IDs must be well formed. A mapping to a deleted field is kept and shown as unavailable
+- Only the forms you edit are submitted when you save; every other form keeps its stored configuration, and if the server cuts a save short, a form that arrived incomplete keeps its stored configuration and a warning is shown
 - Uninstalling removes all plugin data: settings, cron event, and generated files
 
 ## Requirements
@@ -38,13 +38,13 @@ A WordPress plugin that creates configurable XML attachments from Gravity Forms 
 
 1. Copy the plugin folder to `wp-content/plugins/gravity-forms-xml-submissions/`
 2. Activate the plugin in WordPress admin
-3. Go to **Forms → Settings → XML Submissions**
+3. Go to **Forms → XML Submissions**, or use the **Settings** link on the Plugins screen
 
 ## Usage
 
-1. Tick **Enable XML attachments for this form**
-2. Set the **XML root element** name (letters, digits, `_`, `-`, `.`; must start with a letter or underscore)
-3. Tick the notifications that should carry the attachment
+1. Open the form and tick **Enable XML attachments for this form**
+2. Tick the notifications that should carry the attachment
+3. Set the **XML root element** name (letters, digits, `_`, `-`, `.`; must start with a letter or underscore)
 4. Click **Add mapping** and configure each row:
    - **XML element** — the element name to create
    - **Value source** — where the value comes from
@@ -53,9 +53,38 @@ A WordPress plugin that creates configurable XML attachments from Gravity Forms 
 
 ## Known limitation
 
-Attachments are deleted when the request that sends the notification ends. If an SMTP plugin **queues** mail for later delivery (e.g. a background email queue), the file will be gone by the time the queued message is sent. Send notifications synchronously when using this plugin.
+Attachments are deleted when the request that sends the notification ends. Gravity Forms' own background notifications are supported, because the file is created by the request that sends the email. If an SMTP plugin **queues** mail for later delivery (e.g. a background email queue), the file will be gone by the time the queued message is sent. Turn off the SMTP plugin's queue when using this plugin.
+
+## Development
+
+```bash
+php tests/run-tests.php
+```
+
+The tests stub WordPress and Gravity Forms, so they need neither. They cover the PHP; check changes to `assets/settings.js` in a browser.
 
 ## Changelog
+
+### 1.2.0
+
+- **Changed output:** list fields are now written as readable text (`One, Two`, or JSON for multi-column lists) instead of serialised PHP (`a:2:{i:0;…}`). Check any system that reads this value
+- Security: on multisite, a single request that sent notifications for two sites could attach one site's submission to the other site's email when their form and entry IDs matched; each site's temporary files also stay in its own folder
+- Security: `tests/run-tests.php` could be run by anyone over HTTP when the whole folder was deployed; it now only runs from the command line
+- Security: deactivating the plugin removes every generated file, not just those over an hour old, on every site when deactivated network-wide, and the hourly sweep keeps running while Gravity Forms is inactive
+- Fixed: on sites with many forms, forms past PHP's `max_input_vars` limit could never be saved. Only edited forms are now submitted
+- Fixed: a save cut off exactly between two forms was lost without a warning
+- Fixed: an entry changed between two notifications in the same request (for example by Gravity Forms' background worker) sent the second email with outdated XML
+- Fixed: if a temporary file disappeared mid-request, that notification was sent without its XML; the file is now rebuilt
+- Fixed: mapping a whole Product or Consent field produced an empty element; its sub-values are now listed
+- Fixed: attachments set by another plugin as a single path were discarded
+- Fixed: browsers no longer restore half-edited values on reload, which could cause a false "cut off" warning
+- Fixed: the settings screen overflowed sideways on phones, hiding the value column and Remove buttons; mappings now stack as cards
+- Performance: on a site with 46 forms and about 400 mappings, the settings page is 65% smaller, and a one-form save sends 43 values instead of 1,452 and runs about 50 database queries instead of 183
+- Performance: the settings option is no longer queried on every admin and AJAX request, and the next save turns autoloading off on sites that started on 1.0.0
+- Usability: forms are collapsible and show whether they are on, inactive, in the trash or have unsaved changes; active forms come first; unconfigured trashed forms are hidden
+- Usability: element names are checked before saving, so a typo no longer discards the row; leaving with unsaved changes asks for confirmation; **Add mapping** stops at the 100-mapping limit
+- Accessibility: every control is named by its column and mapping number; new rows receive focus; ticked checkboxes stay visible in high contrast mode; the help tooltip, which was cut off by the table, is now plain visible text
+
 
 ### 1.1.1
 

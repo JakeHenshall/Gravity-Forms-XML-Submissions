@@ -2,7 +2,7 @@
 /**
  * Plugin Name: Gravity Forms XML Submissions
  * Description: Creates configurable XML attachments from Gravity Forms submissions.
- * Version: 1.1.1
+ * Version: 1.2.0
  * Author: nought.digital
  * Author URI: https://nought.digital/
  * Requires at least: 6.5
@@ -15,12 +15,19 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 final class GFXS_Plugin {
+	private const VERSION         = '1.2.0';
 	private const OPTION_NAME     = 'gfxs_settings';
 	private const CAPABILITY      = 'manage_options';
 	private const MAX_MAPPINGS    = 100;
 	private const MAX_XML_BYTES   = 8192000; // 8 MB — most mail servers reject attachments above ~10 MB.
 	private const ATTACHMENT_DIR  = 'gfxs-attachments';
 	private const CLEANUP_HOOK    = 'gfxs_cleanup_temp_attachments';
+
+	/**
+	 * Accepted element names, shared by the server check and the inputs'
+	 * `pattern` attribute (hence the escaped hyphen, which browsers require).
+	 */
+	private const XML_NAME_PATTERN = '[A-Za-z_][A-Za-z0-9._\-]*';
 
 	/**
 	 * Temporary files created during the current request.
@@ -30,8 +37,9 @@ final class GFXS_Plugin {
 	private array $temporary_files = array();
 
 	/**
-	 * Generated XML paths for the current request, keyed by form and entry ID, so the
-	 * document is written once even when several notifications match.
+	 * Generated XML paths for the current request, keyed by entry ID and content, so
+	 * matching notifications share one file but an entry that changes mid-request
+	 * (one background worker can send many notifications) is never served stale XML.
 	 *
 	 * @var array<string, string>
 	 */
@@ -43,6 +51,13 @@ final class GFXS_Plugin {
 	 * @var string|null
 	 */
 	private ?string $attachment_dir = null;
+
+	/**
+	 * Hook suffix of the settings screen, once registered.
+	 *
+	 * @var string
+	 */
+	private string $page_hook = '';
 
 	public function __construct() {
 		add_action( 'plugins_loaded', array( $this, 'initialise' ) );
@@ -56,7 +71,7 @@ final class GFXS_Plugin {
 
 		// Store settings without autoloading: they are only needed on
 		// submissions and admin screens, not on every frontend request.
-		add_option( self::OPTION_NAME, array( 'forms' => array() ), '', 'no' );
+		add_option( self::OPTION_NAME, array( 'forms' => array() ), '', false );
 
 		self::schedule_cleanup();
 	}
@@ -73,13 +88,33 @@ final class GFXS_Plugin {
 		}
 	}
 
-	public static function deactivate(): void {
-		wp_clear_scheduled_hook( self::CLEANUP_HOOK );
-		self::delete_stale_attachment_files();
+	/**
+	 * Nothing sweeps the directory once the plugin is off, so remove every
+	 * generated file now, however recent.
+	 *
+	 * @param bool $network_wide Whether a multisite network is deactivating the plugin.
+	 */
+	public static function deactivate( $network_wide = false ): void {
+		if ( ! $network_wide ) {
+			wp_clear_scheduled_hook( self::CLEANUP_HOOK );
+			self::delete_attachment_files( 0 );
+			return;
+		}
+
+		foreach ( get_sites( array( 'fields' => 'ids', 'number' => 0 ) ) as $site_id ) {
+			switch_to_blog( (int) $site_id );
+			self::deactivate();
+			restore_current_blog();
+		}
 	}
 
 	public function initialise(): void {
 		add_action( 'init', array( $this, 'load_textdomain' ) );
+
+		// Registered before the dependency checks: leftover files hold
+		// submission data and must be swept even while Gravity Forms is off.
+		add_action( self::CLEANUP_HOOK, array( $this, 'cleanup_stale_files' ) );
+		self::schedule_cleanup();
 
 		if ( ! class_exists( 'GFAPI' ) ) {
 			add_action( 'admin_notices', array( $this, 'render_dependency_notice' ) );
@@ -93,10 +128,9 @@ final class GFXS_Plugin {
 
 		add_action( 'admin_menu', array( $this, 'register_settings_page' ), 20 );
 		add_action( 'admin_init', array( $this, 'register_settings' ) );
-		add_action( self::CLEANUP_HOOK, array( $this, 'cleanup_stale_files' ) );
+		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_assets' ) );
+		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( $this, 'add_settings_link' ) );
 		add_filter( 'gform_notification', array( $this, 'attach_xml' ), 10, 3 );
-
-		self::schedule_cleanup();
 	}
 
 	/**
@@ -131,7 +165,7 @@ final class GFXS_Plugin {
 	}
 
 	public function register_settings_page(): void {
-		add_submenu_page(
+		$this->page_hook = (string) add_submenu_page(
 			'gf_edit_forms',
 			__( 'XML Submissions', 'gravity-forms-xml-submissions' ),
 			__( 'XML Submissions', 'gravity-forms-xml-submissions' ),
@@ -144,9 +178,15 @@ final class GFXS_Plugin {
 	public function register_settings(): void {
 		// If the option is missing (activation skipped), update_option() would
 		// fall through to add_option(), running the sanitise callback twice
-		// and creating an autoloaded option. Create it up front instead.
-		if ( false === get_option( self::OPTION_NAME, false ) ) {
-			add_option( self::OPTION_NAME, array( 'forms' => array() ), '', 'no' );
+		// and creating an autoloaded option. Create it up front instead, but
+		// only when saving: admin_init also runs on every AJAX request.
+		if ( 'options.php' === ( $GLOBALS['pagenow'] ?? '' ) ) {
+			if ( false === get_option( self::OPTION_NAME, false ) ) {
+				add_option( self::OPTION_NAME, array( 'forms' => array() ), '', false );
+			}
+
+			// Version 1.0.0 created the option with autoloading on.
+			wp_set_option_autoload( self::OPTION_NAME, false );
 		}
 
 		register_setting(
@@ -163,9 +203,9 @@ final class GFXS_Plugin {
 	/**
 	 * Validate settings against the forms, notifications and fields that exist.
 	 *
-	 * Configurations for forms that are not represented in the submitted data
-	 * (inactive, trashed, or lost to a truncated POST) are preserved rather
-	 * than wiped, so a save never destroys other forms' configurations.
+	 * The settings screen submits only the forms that were edited, so large
+	 * sites stay under PHP's max_input_vars. Every other form that still
+	 * exists keeps its stored configuration.
 	 *
 	 * @param mixed $input Submitted option value.
 	 * @return array{forms: array<int, array<string, mixed>>}
@@ -175,35 +215,30 @@ final class GFXS_Plugin {
 			return $this->get_settings();
 		}
 
-		// Enumerate every form in any state (active, inactive, trashed) so
-		// each configuration remains editable and is never dropped.
-		$available_forms = $this->get_all_forms();
-		if ( empty( $available_forms ) ) {
+		$form_ids = $this->get_form_ids();
+		if ( empty( $form_ids ) ) {
 			return $this->get_settings();
 		}
 
 		$previous_forms = $this->get_settings()['forms'];
 		$clean          = array( 'forms' => array() );
+		$has_counters   = false;
 
-		foreach ( $available_forms as $form ) {
-			$form_id = absint( rgar( $form, 'id' ) );
-			$raw     = $input['forms'][ $form_id ] ?? null;
-			// settings_errors() prints messages as raw HTML, and form titles
-			// can be edited by non-administrators, so escape them here.
-			$title   = esc_html( (string) rgar( $form, 'title' ) );
+		foreach ( $form_ids as $form_id ) {
+			$raw  = $input['forms'][ $form_id ] ?? null;
+			$form = is_array( $raw ) ? GFAPI::get_form( $form_id ) : null;
 
-			if ( ! $form_id ) {
-				continue;
-			}
-
-			// Form absent from this POST (truncated payload, race with form
-			// creation): keep whatever configuration is already stored.
-			if ( ! is_array( $raw ) ) {
+			// Not submitted, or not loadable: keep what is stored.
+			if ( ! is_array( $form ) ) {
 				if ( isset( $previous_forms[ $form_id ] ) && is_array( $previous_forms[ $form_id ] ) ) {
 					$clean['forms'][ $form_id ] = $previous_forms[ $form_id ];
 				}
 				continue;
 			}
+
+			// settings_errors() prints messages as raw HTML, and form titles
+			// can be edited by non-administrators, so escape them here.
+			$title = esc_html( (string) rgar( $form, 'title' ) );
 
 			// Truncated POST: PHP's max_input_vars keeps only the first N
 			// fields, in document order. Each form section starts with an
@@ -211,8 +246,9 @@ final class GFXS_Plugin {
 			// counter arrived but the sentinel or some rendered rows did not,
 			// this form was cut off — keep the stored configuration.
 			if ( isset( $raw['expected_mappings'] ) && is_numeric( (string) $raw['expected_mappings'] ) ) {
-				$rendered  = absint( $raw['expected_mappings'] );
-				$submitted = count( (array) ( $raw['mappings'] ?? array() ) );
+				$has_counters = true;
+				$rendered     = absint( $raw['expected_mappings'] );
+				$submitted    = count( (array) ( $raw['mappings'] ?? array() ) );
 
 				if ( $submitted < $rendered || ! isset( $raw['complete'] ) ) {
 					if ( isset( $previous_forms[ $form_id ] ) && is_array( $previous_forms[ $form_id ] ) ) {
@@ -289,35 +325,42 @@ final class GFXS_Plugin {
 			);
 		}
 
+		// The settings screen closes with its own sentinel, so a cut that
+		// falls between two forms is reported as well.
+		if ( $has_counters && ! isset( $input['complete'] ) ) {
+			add_settings_error(
+				self::OPTION_NAME,
+				'gfxs_truncated',
+				sprintf(
+					/* translators: %s: Maximum number of form values PHP accepts per request. */
+					__( 'Some of your changes may not have been saved, because the end of this save did not arrive. Please check your forms below. If it happens again, edit fewer forms at a time, or ask your host to raise PHP’s max_input_vars limit (currently %s).', 'gravity-forms-xml-submissions' ),
+					number_format_i18n( (int) ini_get( 'max_input_vars' ) )
+				),
+				'warning'
+			);
+		}
+
 		return $clean;
 	}
 
 	/**
-	 * Every form in any state (active, inactive, trashed).
+	 * IDs of every form in any state: active first, then inactive, then trashed.
 	 *
-	 * GFAPI's arguments are equality filters, not toggles, so all four
-	 * combinations are fetched and merged.
+	 * The arguments are equality filters, not toggles, so all four
+	 * combinations are fetched.
 	 *
-	 * @return array<int, array<string, mixed>>
+	 * @return int[]
 	 */
-	private function get_all_forms(): array {
-		$all = array();
+	private function get_form_ids(): array {
+		$form_ids = array();
 
-		foreach ( array( true, false ) as $active ) {
-			foreach ( array( true, false ) as $trash ) {
-				$forms = GFAPI::get_forms( $active, $trash );
-				if ( is_array( $forms ) ) {
-					foreach ( $forms as $form ) {
-						$form_id = absint( rgar( $form, 'id' ) );
-						if ( $form_id && ! isset( $all[ $form_id ] ) ) {
-							$all[ $form_id ] = $form;
-						}
-					}
-				}
+		foreach ( array( false, true ) as $trash ) {
+			foreach ( array( true, false ) as $active ) {
+				$form_ids = array_merge( $form_ids, (array) GFFormsModel::get_form_ids( $active, $trash ) );
 			}
 		}
 
-		return array_values( $all );
+		return array_values( array_unique( array_filter( array_map( 'absint', $form_ids ) ) ) );
 	}
 
 	/**
@@ -403,298 +446,98 @@ final class GFXS_Plugin {
 		return $mappings;
 	}
 
+	/**
+	 * Load the settings screen's stylesheet and script, on that screen only.
+	 */
+	public function enqueue_assets( string $hook_suffix ): void {
+		if ( '' === $this->page_hook || $hook_suffix !== $this->page_hook ) {
+			return;
+		}
+
+		wp_enqueue_style( 'gfxs-settings', plugins_url( 'assets/settings.css', __FILE__ ), array(), self::VERSION );
+		wp_enqueue_script(
+			'gfxs-settings',
+			plugins_url( 'assets/settings.js', __FILE__ ),
+			array(),
+			self::VERSION,
+			array(
+				'strategy'  => 'defer',
+				'in_footer' => true,
+			)
+		);
+	}
+
+	/**
+	 * @param string[] $links Action links shown on the Plugins screen.
+	 * @return string[]
+	 */
+	public function add_settings_link( $links ): array {
+		$link = sprintf(
+			'<a href="%s">%s</a>',
+			esc_url( admin_url( 'admin.php?page=gfxs-settings' ) ),
+			esc_html__( 'Settings', 'gravity-forms-xml-submissions' )
+		);
+
+		return array_merge( array( $link ), (array) $links );
+	}
+
 	public function render_settings_page(): void {
 		if ( ! current_user_can( self::CAPABILITY ) ) {
 			wp_die( esc_html__( 'You do not have permission to manage these settings.', 'gravity-forms-xml-submissions' ) );
 		}
 
-		$forms    = $this->get_all_forms();
-		$settings = $this->get_settings();
+		$configs = $this->get_settings()['forms'];
+		$forms   = array();
+		foreach ( $this->get_form_ids() as $form_id ) {
+			$form = GFAPI::get_form( $form_id );
+
+			// A trashed form cannot be submitted, so it is only worth showing
+			// when it has a configuration to review.
+			if ( is_array( $form ) && ( ! rgar( $form, 'is_trash' ) || ! empty( $configs[ $form_id ] ) ) ) {
+				$forms[ $form_id ] = $form;
+			}
+		}
 		?>
 		<div class="wrap">
 			<h1><?php echo esc_html__( 'Gravity Forms XML Submissions', 'gravity-forms-xml-submissions' ); ?></h1>
-			<p><?php echo esc_html__( 'Enable a form, choose its email notifications, then map XML elements to submission values.', 'gravity-forms-xml-submissions' ); ?></p>
 			<?php
 			// Unfiltered: options.php stores its "Settings saved." notice
 			// under the "general" setting, so filtering would hide it.
 			settings_errors();
 			?>
 
-			<form action="options.php" method="post" class="gfxs-settings-form">
-				<?php settings_fields( 'gfxs_settings_group' ); ?>
+			<?php if ( empty( $forms ) ) : ?>
+				<p><?php echo esc_html__( 'XML attachments are configured per form, and there are no forms yet.', 'gravity-forms-xml-submissions' ); ?></p>
+				<p><a class="button button-primary" href="<?php echo esc_url( admin_url( 'admin.php?page=gf_new_form' ) ); ?>"><?php echo esc_html__( 'Create a form', 'gravity-forms-xml-submissions' ); ?></a></p>
+			<?php else : ?>
+				<p><?php echo esc_html__( 'Open a form, choose the email notifications that should carry the XML, then map XML elements to submission values.', 'gravity-forms-xml-submissions' ); ?></p>
+				<noscript><div class="notice notice-warning inline"><p><?php echo esc_html__( 'Turn on JavaScript to change these settings.', 'gravity-forms-xml-submissions' ); ?></p></div></noscript>
 
-				<?php if ( empty( $forms ) ) : ?>
-					<p><?php echo esc_html__( 'Create a Gravity Forms form before configuring XML submissions.', 'gravity-forms-xml-submissions' ); ?></p>
-				<?php else : ?>
-					<p id="gfxs-live-region" class="screen-reader-text" aria-live="polite"></p>
-					<?php foreach ( $forms as $form ) : ?>
-						<?php $this->render_form_settings( $form, (array) ( $settings['forms'][ absint( rgar( $form, 'id' ) ) ] ?? array() ) ); ?>
+				<?php // autocomplete="off" stops Firefox restoring stale values, including the hidden row counters, on reload. ?>
+				<form
+					action="options.php"
+					method="post"
+					class="gfxs-settings-form"
+					autocomplete="off"
+					data-saving="<?php echo esc_attr__( 'Saving…', 'gravity-forms-xml-submissions' ); ?>"
+					data-unavailable-field="<?php echo esc_attr__( 'Unavailable field', 'gravity-forms-xml-submissions' ); ?>"
+					data-row-added="<?php echo esc_attr__( 'Mapping added.', 'gravity-forms-xml-submissions' ); ?>"
+					data-row-removed="<?php echo esc_attr__( 'Mapping removed.', 'gravity-forms-xml-submissions' ); ?>"
+				>
+					<?php settings_fields( 'gfxs_settings_group' ); ?>
+					<p class="screen-reader-text gfxs-live-region" aria-live="polite"></p>
+					<?php foreach ( $forms as $form_id => $form ) : ?>
+						<?php $this->render_form_settings( $form, (array) ( $configs[ $form_id ] ?? array() ), 1 === count( $forms ) ); ?>
 					<?php endforeach; ?>
-					<?php submit_button(); ?>
-				<?php endif; ?>
-			</form>
+					<?php // Must stay the last field of the form: see sanitise_settings(). ?>
+					<input type="hidden" name="<?php echo esc_attr( self::OPTION_NAME ); ?>[complete]" value="1">
+					<?php
+					// Enabled by settings.js: the mapping rows do not exist without it.
+					submit_button( '', 'primary', 'submit', true, array( 'disabled' => 'disabled' ) );
+					?>
+				</form>
+			<?php endif; ?>
 		</div>
-
-		<style>
-			.gfxs-form { background: #fff; border: 1px solid #c3c4c7; margin: 16px 0; padding: 16px; }
-			.gfxs-form h2 { margin-top: 0; }
-			.gfxs-form fieldset { margin: 16px 0; }
-			.gfxs-hint { display: block; margin-top: 4px; }
-			.gfxs-form legend { font-weight: 600; margin-bottom: 8px; }
-			.gfxs-notifications label { display: block; margin: 6px 0; }
-			.gfxs-table-wrap { overflow-x: auto; max-width: 100%; }
-			.gfxs-mappings { border-collapse: collapse; min-width: 720px; width: 100%; }
-			.gfxs-mappings th, .gfxs-mappings td { padding: 8px; text-align: left; vertical-align: middle; }
-			.gfxs-mappings input[type="text"], .gfxs-mappings select { width: 100%; min-width: 140px; }
-			.gfxs-mappings th:nth-child(1) { width: 26%; }
-			.gfxs-mappings th:nth-child(2) { width: 26%; }
-			.gfxs-mappings th:nth-child(3) { width: 38%; }
-			.gfxs-mappings th:last-child { width: 10%; }
-			.gfxs-mappings .gfxs-remove { border-color: #d63638; color: #b32d2e; min-height: 30px; width: auto; }
-			.gfxs-mappings .gfxs-remove:hover,
-			.gfxs-mappings .gfxs-remove:focus { background: #d63638; border-color: #d63638; color: #fff; }
-			.gfxs-help-wrap { display: inline-block; position: relative; vertical-align: middle; margin-left: 4px; }
-			.gfxs-help { align-items: center; border: 1px solid #646970; border-radius: 50%; box-sizing: border-box; cursor: pointer; display: inline-flex; font-size: 11px; height: 24px; justify-content: center; line-height: 22px; padding: 0; width: 24px; }
-			.gfxs-help:hover,
-			.gfxs-help:focus { color: var(--wp-admin-theme-color, #2271b1); }
-			.gfxs-tooltip { background: #1d2327; border-radius: 3px; color: #fff; display: none; font-size: 12px; font-weight: 400; left: 50%; line-height: 1.4; padding: 8px 10px; position: absolute; text-align: left; top: calc(100% + 7px); transform: translateX(-50%); white-space: normal; width: 240px; z-index: 10; }
-			.gfxs-tooltip::before { content: ""; height: 8px; left: 0; position: absolute; right: 0; top: -8px; }
-			.gfxs-tooltip.is-visible { display: block; }
-		</style>
-		<script>
-			document.addEventListener('DOMContentLoaded', function () {
-				var liveRegion = document.getElementById('gfxs-live-region');
-
-				function announce(message) {
-					if (!liveRegion) {
-						return;
-					}
-					liveRegion.textContent = '';
-					window.setTimeout(function () {
-						liveRegion.textContent = message;
-					}, 50);
-				}
-
-				function updateMappingHeader(tbody) {
-					var table = tbody.closest('table');
-					if (!table) {
-						return;
-					}
-					var head = table.querySelector('thead');
-					if (head) {
-						head.hidden = tbody.children.length === 0;
-					}
-				}
-
-				function syncExpectedMappings(section) {
-					var counter = section.querySelector('input[name$="[expected_mappings]"]');
-					if (!counter) {
-						return;
-					}
-					counter.value = section.querySelectorAll('.gfxs-mappings tbody tr').length;
-				}
-
-				function renumberRemoveButtons(scope) {
-					(scope || document).querySelectorAll('.gfxs-mappings tbody').forEach(function (tbody) {
-						tbody.querySelectorAll('.gfxs-remove').forEach(function (button, index) {
-							button.setAttribute('aria-label', '<?php echo esc_js( __( 'Remove mapping', 'gravity-forms-xml-submissions' ) ); ?> ' + (index + 1));
-						});
-					});
-				}
-
-				function populateFieldSelect(row, formId) {
-					var select = row.querySelector('.gfxs-field-value');
-					var fields = document.getElementById('gfxs-fields-' + formId);
-					var placeholder = document.createElement('option');
-
-					placeholder.value = '';
-					placeholder.textContent = '<?php echo esc_js( __( 'Select a field', 'gravity-forms-xml-submissions' ) ); ?>';
-					select.appendChild(placeholder);
-
-					if (!fields) {
-						return;
-					}
-
-					fields.querySelectorAll('option').forEach(function (field) {
-						var option = document.createElement('option');
-						option.value = field.value;
-						option.textContent = field.value + ' — ' + field.textContent;
-						select.appendChild(option);
-					});
-				}
-
-				function updateValueControl(row) {
-					var source = row.querySelector('.gfxs-source').value;
-					var fieldSelect = row.querySelector('.gfxs-field-value');
-					var textInput = row.querySelector('.gfxs-text-value');
-					var usesField = source === 'field';
-					var usesText = source === 'fixed' || source === 'reference';
-
-					fieldSelect.hidden = !usesField;
-					fieldSelect.disabled = !usesField;
-					textInput.hidden = !usesText;
-					textInput.disabled = !usesText;
-
-					if (usesText) {
-						textInput.placeholder = source === 'reference'
-							? '<?php echo esc_js( __( 'Optional reference prefix', 'gravity-forms-xml-submissions' ) ); ?>'
-							: '<?php echo esc_js( __( 'Enter fixed text', 'gravity-forms-xml-submissions' ) ); ?>';
-					}
-				}
-
-				document.querySelectorAll('.gfxs-add').forEach(function (button) {
-					button.addEventListener('click', function () {
-						var section = button.closest('.gfxs-form');
-						var table = section.querySelector('tbody');
-						var formId = button.dataset.formId;
-						var index = parseInt(table.dataset.nextIndex, 10);
-						var row = document.createElement('tr');
-						var prefix = '<?php echo esc_js( self::OPTION_NAME ); ?>[forms][' + formId + '][mappings][' + index + ']';
-
-						table.dataset.nextIndex = index + 1;
-						row.innerHTML =
-							'<td><input name="' + prefix + '[element]" type="text" spellcheck="false" autocomplete="off" required aria-label="<?php echo esc_js( __( 'XML element name', 'gravity-forms-xml-submissions' ) ); ?>"></td>' +
-							'<td><select class="gfxs-source" name="' + prefix + '[source]" aria-label="<?php echo esc_js( __( 'Value source', 'gravity-forms-xml-submissions' ) ); ?>">' +
-								'<option value="field"><?php echo esc_js( __( 'Form field', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-								'<option value="fixed"><?php echo esc_js( __( 'Fixed text', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-								'<option value="entry_id"><?php echo esc_js( __( 'Entry ID', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-								'<option value="reference"><?php echo esc_js( __( 'Generated reference', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-								'<option value="form_title"><?php echo esc_js( __( 'Form title', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-								'<option value="date_time"><?php echo esc_js( __( 'Submission date and time', 'gravity-forms-xml-submissions' ) ); ?></option>' +
-							'</select></td>' +
-							'<td class="gfxs-value-cell">' +
-								'<select class="gfxs-field-value" name="' + prefix + '[field_value]" required aria-label="<?php echo esc_js( __( 'Field ID', 'gravity-forms-xml-submissions' ) ); ?>"></select>' +
-								'<input class="gfxs-text-value" name="' + prefix + '[text_value]" type="text" aria-label="<?php echo esc_js( __( 'Fixed text or reference prefix', 'gravity-forms-xml-submissions' ) ); ?>" hidden disabled>' +
-							'</td>' +
-							'<td><button class="button button-secondary gfxs-remove" type="button"><?php echo esc_js( __( 'Remove', 'gravity-forms-xml-submissions' ) ); ?></button></td>';
-
-						table.appendChild(row);
-						populateFieldSelect(row, formId);
-						updateValueControl(row);
-						updateMappingHeader(table);
-						syncExpectedMappings(section);
-						renumberRemoveButtons(section);
-						announce('<?php echo esc_js( __( 'Mapping row added.', 'gravity-forms-xml-submissions' ) ); ?>');
-					});
-				});
-
-				document.querySelectorAll('.gfxs-mappings tbody tr').forEach(updateValueControl);
-				renumberRemoveButtons(document);
-
-				var settingsForm = document.querySelector('.gfxs-settings-form');
-
-				function restoreSubmitButtons(form) {
-					form.querySelectorAll('input[type="submit"], button[type="submit"]').forEach(function (button) {
-						button.disabled = false;
-						if (button.tagName === 'INPUT' && button.dataset.originalValue) {
-							button.value = button.dataset.originalValue;
-						}
-					});
-				}
-
-				if (settingsForm) {
-					settingsForm.addEventListener('submit', function (submitEvent) {
-						if (settingsForm.dataset.submitting === '1') {
-							submitEvent.preventDefault();
-							return;
-						}
-
-						settingsForm.dataset.submitting = '1';
-						settingsForm.querySelectorAll('input[type="submit"], button[type="submit"]').forEach(function (button) {
-							if (button.tagName === 'INPUT' && !button.dataset.originalValue) {
-								button.dataset.originalValue = button.value;
-							}
-							button.disabled = true;
-							if (button.tagName === 'INPUT') {
-								button.value = '<?php echo esc_js( __( 'Saving…', 'gravity-forms-xml-submissions' ) ); ?>';
-							}
-						});
-					});
-
-					window.addEventListener('pageshow', function (eventData) {
-						if (eventData.persisted && settingsForm.dataset.submitting === '1') {
-							settingsForm.dataset.submitting = '';
-							restoreSubmitButtons(settingsForm);
-						}
-					});
-				}
-
-				document.addEventListener('change', function (eventData) {
-					if (eventData.target.classList.contains('gfxs-source')) {
-						updateValueControl(eventData.target.closest('tr'));
-					}
-				});
-
-				document.addEventListener('click', function (eventData) {
-					var removeButton;
-
-					if (eventData.target.classList.contains('gfxs-remove')) {
-						removeButton = eventData.target;
-						var row = removeButton.closest('tr');
-						var section = removeButton.closest('.gfxs-form');
-						var tbody = row.closest('tbody');
-						var nextRow = row.nextElementSibling || row.previousElementSibling;
-
-						row.remove();
-						updateMappingHeader(tbody);
-						syncExpectedMappings(section);
-						renumberRemoveButtons(section);
-
-						var focusTarget = nextRow
-							? nextRow.querySelector('.gfxs-remove')
-							: section.querySelector('.gfxs-add');
-						if (focusTarget) {
-							focusTarget.focus();
-						}
-
-						announce('<?php echo esc_js( __( 'Mapping row removed.', 'gravity-forms-xml-submissions' ) ); ?>');
-						return;
-					}
-				});
-
-				// Tooltips (WCAG 1.4.13): shown on hover or focus, stay open
-				// while the pointer is over the tooltip itself, and dismiss
-				// with Escape without moving focus.
-				function setTooltip(wrap, isVisible) {
-					var tooltip = wrap.querySelector('.gfxs-tooltip');
-					if (tooltip) {
-						tooltip.classList.toggle('is-visible', isVisible);
-					}
-				}
-
-				document.querySelectorAll('.gfxs-help-wrap').forEach(function (wrap) {
-					var button = wrap.querySelector('.gfxs-help');
-
-					wrap.addEventListener('mouseenter', function () {
-						setTooltip(wrap, true);
-					});
-					wrap.addEventListener('mouseleave', function () {
-						if (document.activeElement !== button) {
-							setTooltip(wrap, false);
-						}
-					});
-					if (button) {
-						button.addEventListener('focus', function () {
-							setTooltip(wrap, true);
-						});
-						button.addEventListener('blur', function () {
-							setTooltip(wrap, false);
-						});
-						button.addEventListener('click', function () {
-							setTooltip(wrap, true);
-						});
-					}
-				});
-
-				document.addEventListener('keydown', function (keyEvent) {
-					if (keyEvent.key === 'Escape') {
-						document.querySelectorAll('.gfxs-tooltip.is-visible').forEach(function (tooltip) {
-							tooltip.classList.remove('is-visible');
-						});
-					}
-				});
-			});
-		</script>
 		<?php
 	}
 
@@ -702,147 +545,164 @@ final class GFXS_Plugin {
 	 * @param array<string, mixed> $form Gravity Forms form.
 	 * @param array<string, mixed> $config Saved configuration.
 	 */
-	private function render_form_settings( array $form, array $config ): void {
+	private function render_form_settings( array $form, array $config, bool $is_open ): void {
 		$form_id       = absint( rgar( $form, 'id' ) );
 		$name_prefix   = self::OPTION_NAME . '[forms][' . $form_id . ']';
+		$id_prefix     = 'gfxs-' . $form_id;
 		$enabled       = ! empty( $config['enabled'] );
 		$root          = $config['root'] ?? 'submission';
-		$notifications = (array) ( $config['notifications'] ?? array() );
-		$mappings      = (array) ( $config['mappings'] ?? array() );
+		$notifications = array_map( 'strval', (array) ( $config['notifications'] ?? array() ) );
+		$mappings      = array();
+		foreach ( (array) ( $config['mappings'] ?? array() ) as $mapping ) {
+			$mappings[] = array(
+				'element' => (string) ( $mapping['element'] ?? '' ),
+				'source'  => (string) ( $mapping['source'] ?? '' ),
+				'value'   => (string) ( $mapping['value'] ?? '' ),
+			);
+		}
 		$fields        = $this->get_field_choices( $form );
-		$options       = $this->get_field_options( $fields );
-		$title_id      = 'gfxs-form-title-' . $form_id;
-		$root_hint_id  = 'gfxs-root-hint-' . $form_id;
 		?>
-		<section class="gfxs-form" role="group" aria-labelledby="<?php echo esc_attr( $title_id ); ?>">
-			<h2 id="<?php echo esc_attr( $title_id ); ?>"><?php echo esc_html( rgar( $form, 'title' ) ); ?></h2>
-			<input type="hidden" name="<?php echo esc_attr( $name_prefix ); ?>[expected_mappings]" value="<?php echo esc_attr( count( $mappings ) ); ?>">
-
-			<label>
-				<input name="<?php echo esc_attr( $name_prefix ); ?>[enabled]" type="checkbox" value="1" <?php checked( $enabled ); ?>>
-				<?php echo esc_html__( 'Enable XML attachments for this form', 'gravity-forms-xml-submissions' ); ?>
-			</label>
-
-			<p>
-				<label>
-					<strong><?php echo esc_html__( 'XML root element', 'gravity-forms-xml-submissions' ); ?></strong><br>
-					<input class="regular-text" name="<?php echo esc_attr( $name_prefix ); ?>[root]" type="text" value="<?php echo esc_attr( $root ); ?>" aria-describedby="<?php echo esc_attr( $root_hint_id ); ?>" spellcheck="false" autocomplete="off">
-				</label>
-				<span id="<?php echo esc_attr( $root_hint_id ); ?>" class="description gfxs-hint">
-					<?php echo esc_html__( 'Start with a letter or underscore; use only letters, digits, “_”, “-” or “.”. The same rule applies to element names.', 'gravity-forms-xml-submissions' ); ?>
-				</span>
-			</p>
-
-			<fieldset class="gfxs-notifications">
-				<legend><?php echo esc_html__( 'Attach XML to notifications', 'gravity-forms-xml-submissions' ); ?></legend>
-				<?php if ( empty( rgar( $form, 'notifications' ) ) ) : ?>
-					<p><?php echo esc_html__( 'This form has no notifications yet.', 'gravity-forms-xml-submissions' ); ?></p>
+		<details class="gfxs-form" data-form-id="<?php echo esc_attr( $form_id ); ?>" aria-labelledby="<?php echo esc_attr( $id_prefix ); ?>-title" <?php echo $is_open ? 'open' : ''; ?>>
+			<summary>
+				<h2 id="<?php echo esc_attr( $id_prefix ); ?>-title"><?php echo esc_html( rgar( $form, 'title' ) ); ?></h2>
+				<?php if ( $enabled ) : ?>
+					<span class="gfxs-status gfxs-status-on">
+						<?php
+						echo esc_html(
+							sprintf(
+								/* translators: %s: Number of mappings. */
+								_n( 'On, %s mapping', 'On, %s mappings', count( $mappings ), 'gravity-forms-xml-submissions' ),
+								number_format_i18n( count( $mappings ) )
+							)
+						);
+						?>
+					</span>
+				<?php else : ?>
+					<span class="gfxs-status"><?php echo esc_html__( 'Off', 'gravity-forms-xml-submissions' ); ?></span>
 				<?php endif; ?>
-				<?php foreach ( (array) rgar( $form, 'notifications' ) as $notification_id => $notification ) : ?>
-					<?php
-					// Array keys that look numeric become integers in PHP;
-					// compare as strings so saved selections stay ticked.
-					$notification_id = sanitize_key( (string) $notification_id );
-					?>
-					<label>
-						<input name="<?php echo esc_attr( $name_prefix ); ?>[notifications][]" type="checkbox" value="<?php echo esc_attr( $notification_id ); ?>" <?php checked( in_array( $notification_id, array_map( 'strval', $notifications ), true ) ); ?>>
-						<?php echo esc_html( rgar( $notification, 'name' ) ); ?>
-					</label>
-				<?php endforeach; ?>
-			</fieldset>
+				<?php if ( rgar( $form, 'is_trash' ) ) : ?>
+					<span class="gfxs-status"><?php echo esc_html__( 'In trash', 'gravity-forms-xml-submissions' ); ?></span>
+				<?php elseif ( ! rgar( $form, 'is_active' ) ) : ?>
+					<span class="gfxs-status"><?php echo esc_html__( 'Inactive form', 'gravity-forms-xml-submissions' ); ?></span>
+				<?php endif; ?>
+				<span class="gfxs-status gfxs-status-changed" hidden><?php echo esc_html__( 'Unsaved changes', 'gravity-forms-xml-submissions' ); ?></span>
+			</summary>
 
-			<fieldset>
-				<legend><?php echo esc_html__( 'XML mappings', 'gravity-forms-xml-submissions' ); ?></legend>
-				<div class="gfxs-table-wrap">
-					<table class="gfxs-mappings">
-						<thead <?php echo empty( $mappings ) ? 'hidden' : ''; ?>>
-							<tr>
-								<th><?php echo esc_html__( 'XML element', 'gravity-forms-xml-submissions' ); ?></th>
-								<th><?php echo esc_html__( 'Value source', 'gravity-forms-xml-submissions' ); ?></th>
-								<th>
-									<?php echo esc_html__( 'Field ID, fixed text or reference prefix', 'gravity-forms-xml-submissions' ); ?>
-									<span class="gfxs-help-wrap">
-										<button
-											type="button"
-											class="button-link gfxs-help"
-											aria-label="<?php echo esc_attr__( 'Help for the value column', 'gravity-forms-xml-submissions' ); ?>"
-											aria-describedby="gfxs-help-tip-<?php echo esc_attr( $form_id ); ?>"
-										>?</button>
-										<span
-											id="gfxs-help-tip-<?php echo esc_attr( $form_id ); ?>"
-											class="gfxs-tooltip"
-											role="tooltip"
-										><?php echo esc_html__( 'Select a field, enter fixed text or add an optional reference prefix. Entry ID, form title and submission date sources need no additional value.', 'gravity-forms-xml-submissions' ); ?></span>
-									</span>
-								</th>
-								<th><span class="screen-reader-text"><?php echo esc_html__( 'Actions', 'gravity-forms-xml-submissions' ); ?></span></th>
-							</tr>
-						</thead>
-						<tbody data-next-index="<?php echo esc_attr( count( $mappings ) ); ?>">
-							<?php foreach ( $mappings as $index => $mapping ) : ?>
-								<?php $this->render_mapping_row( $name_prefix, absint( $index ), (array) $mapping, $fields, $options ); ?>
-							<?php endforeach; ?>
-						</tbody>
-					</table>
-				</div>
+			<div class="gfxs-form-body">
+				<input type="hidden" name="<?php echo esc_attr( $name_prefix ); ?>[expected_mappings]" value="<?php echo esc_attr( count( $mappings ) ); ?>">
 
-				<datalist id="gfxs-fields-<?php echo esc_attr( $form_id ); ?>">
-					<?php foreach ( $fields as $field_id => $label ) : ?>
-						<option value="<?php echo esc_attr( $field_id ); ?>"><?php echo esc_html( $label ); ?></option>
+				<label>
+					<input name="<?php echo esc_attr( $name_prefix ); ?>[enabled]" type="checkbox" value="1" <?php checked( $enabled ); ?>>
+					<?php echo esc_html__( 'Enable XML attachments for this form', 'gravity-forms-xml-submissions' ); ?>
+				</label>
+
+				<fieldset class="gfxs-notifications">
+					<legend><?php echo esc_html__( 'Attach XML to notifications', 'gravity-forms-xml-submissions' ); ?></legend>
+					<?php if ( empty( rgar( $form, 'notifications' ) ) ) : ?>
+						<p>
+							<?php echo esc_html__( 'This form has no notifications yet.', 'gravity-forms-xml-submissions' ); ?>
+							<a href="<?php echo esc_url( admin_url( 'admin.php?page=gf_edit_forms&view=settings&subview=notification&id=' . $form_id ) ); ?>"><?php echo esc_html__( 'Add a notification', 'gravity-forms-xml-submissions' ); ?></a>
+						</p>
+					<?php endif; ?>
+					<?php foreach ( (array) rgar( $form, 'notifications' ) as $notification_id => $notification ) : ?>
+						<?php
+						// Array keys that look numeric become integers in PHP;
+						// compare as strings so saved selections stay ticked.
+						$notification_id = sanitize_key( (string) $notification_id );
+						?>
+						<label>
+							<input name="<?php echo esc_attr( $name_prefix ); ?>[notifications][]" type="checkbox" value="<?php echo esc_attr( $notification_id ); ?>" <?php checked( in_array( $notification_id, $notifications, true ) ); ?>>
+							<?php echo esc_html( rgar( $notification, 'name' ) ); ?>
+						</label>
 					<?php endforeach; ?>
-				</datalist>
+				</fieldset>
 
 				<p>
-					<button class="button gfxs-add" data-form-id="<?php echo esc_attr( $form_id ); ?>" type="button">
-						<?php echo esc_html__( 'Add mapping', 'gravity-forms-xml-submissions' ); ?>
-					</button>
+					<label for="<?php echo esc_attr( $id_prefix ); ?>-root"><strong><?php echo esc_html__( 'XML root element', 'gravity-forms-xml-submissions' ); ?></strong></label><br>
+					<input id="<?php echo esc_attr( $id_prefix ); ?>-root" class="regular-text" name="<?php echo esc_attr( $name_prefix ); ?>[root]" type="text" value="<?php echo esc_attr( $root ); ?>" required pattern="<?php echo esc_attr( self::XML_NAME_PATTERN ); ?>" title="<?php echo esc_attr( $this->get_xml_name_hint() ); ?>" aria-describedby="<?php echo esc_attr( $id_prefix ); ?>-root-hint" spellcheck="false" autocapitalize="none">
+					<span id="<?php echo esc_attr( $id_prefix ); ?>-root-hint" class="description gfxs-hint"><?php echo esc_html( $this->get_xml_name_hint() ); ?></span>
 				</p>
-			</fieldset>
-			<?php // Must stay the last input in the section: see sanitise_settings(). ?>
-			<input type="hidden" name="<?php echo esc_attr( $name_prefix ); ?>[complete]" value="1">
-		</section>
+
+				<fieldset>
+					<legend><?php echo esc_html__( 'XML mappings', 'gravity-forms-xml-submissions' ); ?></legend>
+					<p class="description"><?php echo esc_html__( 'Each mapping adds one XML element. A generated reference is your prefix followed by the entry ID, such as APP-1042.', 'gravity-forms-xml-submissions' ); ?></p>
+					<table class="gfxs-mappings">
+						<thead hidden>
+							<tr>
+								<th scope="col"><span class="screen-reader-text"><?php echo esc_html__( 'Mapping', 'gravity-forms-xml-submissions' ); ?></span></th>
+								<th scope="col" id="<?php echo esc_attr( $id_prefix ); ?>-col-element"><?php echo esc_html__( 'XML element', 'gravity-forms-xml-submissions' ); ?></th>
+								<th scope="col" id="<?php echo esc_attr( $id_prefix ); ?>-col-source"><?php echo esc_html__( 'Value source', 'gravity-forms-xml-submissions' ); ?></th>
+								<th scope="col" id="<?php echo esc_attr( $id_prefix ); ?>-col-value"><?php echo esc_html__( 'Value', 'gravity-forms-xml-submissions' ); ?></th>
+								<th scope="col"><span class="screen-reader-text"><?php echo esc_html__( 'Actions', 'gravity-forms-xml-submissions' ); ?></span></th>
+							</tr>
+						</thead>
+						<tbody data-max="<?php echo esc_attr( self::MAX_MAPPINGS ); ?>"></tbody>
+					</table>
+
+					<?php
+					// settings.js builds the rows from this template when the form is
+					// opened. Rendering every row with its own copy of the field list
+					// made the page around 1 MB on sites with many forms. Saving
+					// stays disabled until the script has run.
+					?>
+					<template><?php $this->render_mapping_row( $form_id, $fields ); ?></template>
+					<script type="application/json" class="gfxs-saved-mappings"><?php echo wp_json_encode( $mappings, JSON_HEX_TAG | JSON_HEX_AMP ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Inert data block; "<" and "&" are hex-encoded. ?></script>
+
+					<p>
+						<button class="button gfxs-add" type="button"><?php echo esc_html__( 'Add mapping', 'gravity-forms-xml-submissions' ); ?></button>
+						<span class="description gfxs-limit" hidden>
+							<?php
+							echo esc_html(
+								sprintf(
+									/* translators: %s: Maximum number of mappings. */
+									__( 'This form has the maximum of %s mappings.', 'gravity-forms-xml-submissions' ),
+									number_format_i18n( self::MAX_MAPPINGS )
+								)
+							);
+							?>
+						</span>
+					</p>
+				</fieldset>
+				<?php // Must stay the last field of the section: see sanitise_settings(). ?>
+				<input type="hidden" name="<?php echo esc_attr( $name_prefix ); ?>[complete]" value="1">
+			</div>
+		</details>
 		<?php
 	}
 
 	/**
-	 * @param array<string, string> $mapping Mapping configuration.
-	 * @param array<string, string> $fields  Field choices for the form.
-	 * @param array<string, string> $options Escaped option markup from get_field_options().
+	 * Template for one mapping row. settings.js replaces `__INDEX__`.
+	 *
+	 * @param array<string, string> $fields Field choices for the form.
 	 */
-	private function render_mapping_row( string $name_prefix, int $index, array $mapping, array $fields, array $options ): void {
-		$row_name  = $name_prefix . '[mappings][' . $index . ']';
-		$source    = (string) ( $mapping['source'] ?? '' );
-		$value     = (string) ( $mapping['value'] ?? '' );
-		$is_field  = 'field' === $source;
-		$uses_text = in_array( $source, array( 'fixed', 'reference' ), true );
-
-		if ( isset( $fields[ $value ] ) ) {
-			$options[ $value ] = $this->get_field_option( $value, $fields[ $value ], true );
-		}
+	private function render_mapping_row( int $form_id, array $fields ): void {
+		$row_name  = self::OPTION_NAME . "[forms][{$form_id}][mappings][__INDEX__]";
+		$row_id    = "gfxs-{$form_id}-row-__INDEX__";
+		$column_id = "gfxs-{$form_id}-col-";
 		?>
 		<tr>
-			<td>
-				<input name="<?php echo esc_attr( $row_name ); ?>[element]" type="text" spellcheck="false" autocomplete="off" value="<?php echo esc_attr( $mapping['element'] ?? '' ); ?>" required aria-label="<?php echo esc_attr__( 'XML element name', 'gravity-forms-xml-submissions' ); ?>">
+			<td id="<?php echo esc_attr( $row_id ); ?>" class="gfxs-row-label"><span class="gfxs-row-word"><?php echo esc_html__( 'Mapping', 'gravity-forms-xml-submissions' ); ?></span> <span class="gfxs-row-number"></span></td>
+			<td data-label="<?php echo esc_attr__( 'XML element', 'gravity-forms-xml-submissions' ); ?>">
+				<input class="gfxs-element" name="<?php echo esc_attr( $row_name ); ?>[element]" type="text" required pattern="<?php echo esc_attr( self::XML_NAME_PATTERN ); ?>" title="<?php echo esc_attr( $this->get_xml_name_hint() ); ?>" aria-labelledby="<?php echo esc_attr( "{$column_id}element {$row_id}" ); ?>" spellcheck="false" autocapitalize="none">
 			</td>
-			<td>
-				<select class="gfxs-source" name="<?php echo esc_attr( $row_name ); ?>[source]" aria-label="<?php echo esc_attr__( 'Value source', 'gravity-forms-xml-submissions' ); ?>">
-					<?php foreach ( $this->get_source_labels() as $source_value => $label ) : ?>
-						<option value="<?php echo esc_attr( $source_value ); ?>" <?php selected( $mapping['source'] ?? '', $source_value ); ?>><?php echo esc_html( $label ); ?></option>
+			<td data-label="<?php echo esc_attr__( 'Value source', 'gravity-forms-xml-submissions' ); ?>">
+				<select class="gfxs-source" name="<?php echo esc_attr( $row_name ); ?>[source]" aria-labelledby="<?php echo esc_attr( "{$column_id}source {$row_id}" ); ?>">
+					<?php foreach ( $this->get_source_labels() as $source => $label ) : ?>
+						<option value="<?php echo esc_attr( $source ); ?>"><?php echo esc_html( $label ); ?></option>
 					<?php endforeach; ?>
 				</select>
 			</td>
-			<td class="gfxs-value-cell">
-				<select class="gfxs-field-value" name="<?php echo esc_attr( $row_name ); ?>[field_value]" required aria-label="<?php echo esc_attr__( 'Field ID', 'gravity-forms-xml-submissions' ); ?>" <?php echo $is_field ? '' : 'hidden disabled'; ?>>
+			<td data-label="<?php echo esc_attr__( 'Value', 'gravity-forms-xml-submissions' ); ?>">
+				<select class="gfxs-field-value" name="<?php echo esc_attr( $row_name ); ?>[field_value]" required aria-labelledby="<?php echo esc_attr( "{$column_id}value {$row_id}" ); ?>">
 					<option value=""><?php echo esc_html__( 'Select a field', 'gravity-forms-xml-submissions' ); ?></option>
-					<?php if ( $is_field && '' !== $value && ! array_key_exists( $value, $fields ) ) : ?>
-						<option value="<?php echo esc_attr( $value ); ?>" selected><?php echo esc_html( $value . ' — ' . __( 'Unavailable field', 'gravity-forms-xml-submissions' ) ); ?></option>
-					<?php endif; ?>
-					<?php echo implode( "\n", $options ); // Escaped in get_field_option(). ?>
+					<?php foreach ( $fields as $field_id => $label ) : ?>
+						<option value="<?php echo esc_attr( $field_id ); ?>"><?php echo esc_html( $field_id . ' — ' . $label ); ?></option>
+					<?php endforeach; ?>
 				</select>
-				<input class="gfxs-text-value" name="<?php echo esc_attr( $row_name ); ?>[text_value]" type="text" value="<?php echo esc_attr( $value ); ?>" aria-label="<?php echo esc_attr__( 'Fixed text or reference prefix', 'gravity-forms-xml-submissions' ); ?>" <?php echo $uses_text ? '' : 'hidden disabled'; ?>>
+				<input class="gfxs-text-value" name="<?php echo esc_attr( $row_name ); ?>[text_value]" type="text" data-fixed-placeholder="<?php echo esc_attr__( 'Enter fixed text', 'gravity-forms-xml-submissions' ); ?>" data-reference-placeholder="<?php echo esc_attr__( 'Optional prefix', 'gravity-forms-xml-submissions' ); ?>" aria-labelledby="<?php echo esc_attr( "{$column_id}value {$row_id}" ); ?>">
 			</td>
 			<td>
-				<button class="button button-secondary gfxs-remove" type="button"><?php echo esc_html__( 'Remove', 'gravity-forms-xml-submissions' ); ?></button>
+				<button id="<?php echo esc_attr( $row_id ); ?>-remove" class="button gfxs-remove" type="button" aria-labelledby="<?php echo esc_attr( "{$row_id}-remove {$row_id}" ); ?>"><?php echo esc_html__( 'Remove', 'gravity-forms-xml-submissions' ); ?></button>
 			</td>
 		</tr>
 		<?php
@@ -851,8 +711,7 @@ final class GFXS_Plugin {
 	/**
 	 * Add the generated XML file to a configured notification.
 	 *
-	 * The document is generated once per entry per request and reused for
-	 * every matching notification. Files live in a protected uploads
+	 * Notifications that need the same document share one file. Files live in a protected uploads
 	 * sub-directory (denied to web clients, mode 0600) under unpredictable
 	 * names, and are removed on shutdown; an hourly cron removes anything
 	 * left behind by a crashed request.
@@ -879,53 +738,34 @@ final class GFXS_Plugin {
 			return $notification;
 		}
 
-		$entry_id  = absint( rgar( $entry, 'id' ) );
-		$cache_key = $form_id . ':' . $entry_id;
-
-		if ( isset( $this->generated_paths[ $cache_key ] ) ) {
-			$path = $this->generated_paths[ $cache_key ];
-		} else {
-			$xml = $this->create_xml( $config, $form, $entry );
-			if ( ! $xml ) {
-				$this->log_error( 'Unable to create the XML document.' );
-				return $notification;
-			}
-
-			$path = $this->write_xml_file( $xml, $entry_id );
-			if ( ! $path ) {
-				return $notification;
-			}
-
-			$this->generated_paths[ $cache_key ] = $path;
-			$this->temporary_files[]             = $path;
-		}
-
-		if ( ! is_file( $path ) ) {
-			$this->log_error( 'The temporary XML attachment disappeared before sending.' );
-			unset( $this->generated_paths[ $cache_key ] );
+		$xml     = $this->create_xml( $config, $form, $entry );
+		$content = $xml ? $xml->saveXML() : false;
+		if ( ! is_string( $content ) ) {
+			$this->log_error( 'Unable to create the XML document.' );
 			return $notification;
 		}
 
-		$notification['attachments']   = is_array( rgar( $notification, 'attachments' ) ) ? rgar( $notification, 'attachments' ) : array();
+		$path = $this->write_xml_file( $content, absint( rgar( $entry, 'id' ) ) );
+		if ( '' === $path ) {
+			return $notification;
+		}
+
+		// Gravity Forms also accepts a single path here, so keep a string
+		// set by another plugin instead of discarding it.
+		$notification['attachments']   = array_filter( (array) rgar( $notification, 'attachments' ) );
 		$notification['attachments'][] = $path;
 
 		return $notification;
 	}
 
 	/**
-	 * Serialise the document to disk safely, or return an empty string.
+	 * Write the document to a protected temporary file, or reuse the file already
+	 * holding this exact content. Returns an empty string on failure.
 	 *
-	 * @param DOMDocument $xml      Built document.
-	 * @param int         $entry_id Entry ID.
+	 * @param string $content  Serialised XML.
+	 * @param int    $entry_id Entry ID.
 	 */
-	private function write_xml_file( DOMDocument $xml, int $entry_id ): string {
-		$content = $xml->saveXML();
-
-		if ( ! is_string( $content ) ) {
-			$this->log_error( 'Unable to serialise the XML document.' );
-			return '';
-		}
-
+	private function write_xml_file( string $content, int $entry_id ): string {
 		if ( strlen( $content ) > self::MAX_XML_BYTES ) {
 			$this->log_error(
 				sprintf(
@@ -942,6 +782,11 @@ final class GFXS_Plugin {
 			return '';
 		}
 
+		$cache_key = $dir . ':' . $entry_id . ':' . md5( $content );
+		if ( isset( $this->generated_paths[ $cache_key ] ) && is_file( $this->generated_paths[ $cache_key ] ) ) {
+			return $this->generated_paths[ $cache_key ];
+		}
+
 		// Exclusive create ("x") under a random name: never overwrites or
 		// follows an existing file, and needs no directory scan.
 		$path   = '';
@@ -955,6 +800,10 @@ final class GFXS_Plugin {
 			$this->log_error( 'Unable to create the temporary XML attachment.' );
 			return '';
 		}
+
+		// Tracked from the moment it exists, so shutdown removes it even if
+		// writing fails part-way.
+		$this->temporary_files[] = $path;
 
 		// Owner read/write only, applied before any submission data is
 		// written, so other tenants on shared hosting cannot read it. If this
@@ -973,6 +822,8 @@ final class GFXS_Plugin {
 			return '';
 		}
 
+		$this->generated_paths[ $cache_key ] = $path;
+
 		return $path;
 	}
 
@@ -980,12 +831,14 @@ final class GFXS_Plugin {
 	 * Protected (non-web-readable) directory for generated attachments.
 	 */
 	private function get_attachment_dir(): string {
-		if ( null !== $this->attachment_dir && is_dir( $this->attachment_dir ) ) {
-			return $this->attachment_dir;
-		}
-
+		// Looked up every time, because on multisite the current site can change
+		// mid-request. WordPress caches the lookup.
 		$uploads = wp_upload_dir( null, false );
 		$dir     = trailingslashit( $uploads['basedir'] ) . self::ATTACHMENT_DIR;
+
+		if ( $dir === $this->attachment_dir && is_dir( $dir ) ) {
+			return $dir;
+		}
 
 		if ( ! is_dir( $dir ) && ! wp_mkdir_p( $dir ) ) {
 			$this->log_error( sprintf( 'Unable to create the protected attachment directory %s.', $dir ) );
@@ -1020,13 +873,13 @@ final class GFXS_Plugin {
 	 * Covers requests that died before `shutdown` ran (OOM, kill -9).
 	 */
 	public function cleanup_stale_files(): void {
-		self::delete_stale_attachment_files( HOUR_IN_SECONDS );
+		self::delete_attachment_files( HOUR_IN_SECONDS );
 	}
 
 	/**
-	 * @param int $max_age Maximum file age in seconds.
+	 * @param int $min_age Only delete files at least this many seconds old.
 	 */
-	private static function delete_stale_attachment_files( int $max_age = HOUR_IN_SECONDS ): void {
+	private static function delete_attachment_files( int $min_age ): void {
 		$uploads = wp_upload_dir( null, false );
 		$pattern = trailingslashit( $uploads['basedir'] ) . self::ATTACHMENT_DIR . '/gfxs-*.xml';
 		$files   = glob( $pattern );
@@ -1036,7 +889,7 @@ final class GFXS_Plugin {
 		}
 
 		foreach ( $files as $file ) {
-			if ( is_string( $file ) && is_file( $file ) && ( time() - (int) filemtime( $file ) ) > $max_age ) {
+			if ( is_string( $file ) && is_file( $file ) && ( time() - (int) filemtime( $file ) ) >= $min_age ) {
 				wp_delete_file( $file );
 			}
 		}
@@ -1092,18 +945,34 @@ final class GFXS_Plugin {
 
 		switch ( $source ) {
 			case 'field':
-				if ( array_key_exists( $value, $entry ) ) {
+				$has_value = array_key_exists( $value, $entry );
+				if ( $has_value && ! is_serialized( $entry[ $value ] ) ) {
 					return $this->normalise_value( $entry[ $value ] );
 				}
 
-				// Multi-input fields (checkboxes, name, address…) store their
-				// values under sub-input keys such as "3.1"; the parent ID has
-				// no entry key of its own, so let the field combine them.
+				// Two cases need the field itself to produce a readable value:
+				// list fields are stored as serialised PHP, and multi-input
+				// fields (checkboxes, name, address…) store their values under
+				// sub-input keys such as "3.1", leaving the parent ID unset.
 				$field = ( false === strpos( $value, '.' ) && method_exists( 'GFAPI', 'get_field' ) )
 					? GFAPI::get_field( $form, $value )
 					: null;
-				if ( is_object( $field ) && is_array( $field->inputs ?? null ) && method_exists( $field, 'get_value_export' ) ) {
-					return $this->normalise_value( $field->get_value_export( $entry, $value ) );
+				if ( is_object( $field ) && ( $has_value || is_array( $field->inputs ?? null ) ) && method_exists( $field, 'get_value_export' ) ) {
+					$export = $this->normalise_value( $field->get_value_export( $entry, $value ) );
+
+					// Product and Consent fields only export their sub-inputs.
+					if ( '' === $export && is_array( $field->inputs ?? null ) ) {
+						$parts = array();
+						foreach ( $field->inputs as $input ) {
+							$parts[] = $this->normalise_value( $field->get_value_export( $entry, (string) ( $input['id'] ?? '' ) ) );
+						}
+						$export = implode( ', ', array_filter( $parts, 'strlen' ) );
+					}
+
+					return $export;
+				}
+				if ( $has_value ) {
+					return $this->normalise_value( $entry[ $value ] );
 				}
 
 				$this->log_error( sprintf( 'Mapped field %s is missing from the entry — the form field may have been deleted.', $value ) );
@@ -1211,32 +1080,6 @@ final class GFXS_Plugin {
 	}
 
 	/**
-	 * Unselected option markup for every field, built once per form: escaping
-	 * the whole list again for each mapping row dominated the settings screen.
-	 *
-	 * @param array<string, string> $fields Field choices for the form.
-	 * @return array<string, string> Escaped markup keyed by field ID.
-	 */
-	private function get_field_options( array $fields ): array {
-		$options = array();
-
-		foreach ( $fields as $field_id => $label ) {
-			$options[ $field_id ] = $this->get_field_option( (string) $field_id, $label, false );
-		}
-
-		return $options;
-	}
-
-	private function get_field_option( string $field_id, string $label, bool $is_selected ): string {
-		return sprintf(
-			'<option value="%1$s" %2$s>%3$s</option>',
-			esc_attr( $field_id ),
-			selected( $is_selected, true, false ),
-			esc_html( $field_id . ' — ' . $label )
-		);
-	}
-
-	/**
 	 * @return string[]
 	 */
 	private function get_source_types(): array {
@@ -1257,6 +1100,10 @@ final class GFXS_Plugin {
 		);
 	}
 
+	private function get_xml_name_hint(): string {
+		return __( 'Use letters, digits, “_”, “-” and “.”, starting with a letter or underscore.', 'gravity-forms-xml-submissions' );
+	}
+
 	/**
 	 * Return a valid XML element name, or an empty string.
 	 *
@@ -1264,7 +1111,7 @@ final class GFXS_Plugin {
 	 */
 	private function sanitise_xml_name( $name ): string {
 		$name = is_string( $name ) ? trim( $name ) : '';
-		return preg_match( '/^[A-Za-z_][A-Za-z0-9._-]*$/', $name ) ? $name : '';
+		return preg_match( '/^' . self::XML_NAME_PATTERN . '$/D', $name ) ? $name : '';
 	}
 
 	private function log_error( string $message ): void {

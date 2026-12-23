@@ -1,0 +1,222 @@
+.gfxs-form {
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	margin: 0 0 8px;
+}
+
+.gfxs-form summary {
+	align-items: center;
+	cursor: pointer;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 8px;
+	padding: 12px 16px;
+}
+
+/* The flex layout drops the native disclosure marker. */
+.gfxs-form summary::before {
+	border: solid currentColor;
+	border-width: 0 2px 2px 0;
+	content: "";
+	height: 6px;
+	margin-inline-end: 4px;
+	transform: rotate(-45deg);
+	width: 6px;
+}
+
+.rtl .gfxs-form:not([open]) summary::before {
+	transform: rotate(135deg);
+}
+
+.gfxs-form[open] summary::before {
+	transform: rotate(45deg);
+}
+
+.gfxs-form summary::-webkit-details-marker {
+	display: none;
+}
+
+.gfxs-form summary:hover {
+	background: #f6f7f7;
+}
+
+.gfxs-form summary:focus-visible {
+	outline: 2px solid var(--wp-admin-theme-color, #2271b1);
+	outline-offset: -2px;
+}
+
+.gfxs-form h2 {
+	font-size: 14px;
+	line-height: 1.4;
+	margin: 0;
+	overflow-wrap: anywhere;
+}
+
+.gfxs-status {
+	background: #f0f0f1;
+	border-radius: 2px;
+	color: #50575e;
+	font-size: 12px;
+	line-height: 1.5;
+	padding: 2px 8px;
+}
+
+.gfxs-status-on {
+	background: #edfaef;
+	color: #00450c;
+}
+
+.gfxs-status-changed {
+	background: #fcf9e8;
+	color: #614200;
+}
+
+.gfxs-form-body {
+	border-top: 1px solid #dcdcde;
+	padding: 16px;
+}
+
+/* Fieldsets refuse to shrink below their content by default, which pushed
+   the whole page sideways on narrow screens. */
+.gfxs-form fieldset {
+	margin: 20px 0;
+	min-width: 0;
+}
+
+.gfxs-form-body > :last-of-type,
+.gfxs-form fieldset > :last-child {
+	margin-bottom: 0;
+}
+
+.gfxs-form legend {
+	font-weight: 600;
+	margin-bottom: 4px;
+	padding: 0;
+}
+
+.gfxs-hint {
+	display: block;
+	margin-top: 4px;
+}
+
+.gfxs-notifications label {
+	display: block;
+	margin: 6px 0;
+}
+
+.gfxs-mappings {
+	border-collapse: collapse;
+	margin-top: 8px;
+	table-layout: fixed;
+	width: 100%;
+}
+
+.gfxs-mappings th,
+.gfxs-mappings td {
+	padding: 6px 12px 6px 0;
+	text-align: start;
+	vertical-align: middle;
+}
+
+.rtl .gfxs-mappings th,
+.rtl .gfxs-mappings td {
+	padding: 6px 0 6px 12px;
+}
+
+.gfxs-mappings th:first-child {
+	width: 24px;
+}
+
+.gfxs-mappings th:last-child {
+	width: 88px;
+}
+
+.gfxs-mappings input[type="text"],
+.gfxs-mappings select {
+	max-width: none;
+	width: 100%;
+}
+
+.gfxs-row-label {
+	color: #50575e;
+}
+
+.wp-core-ui .gfxs-mappings .gfxs-remove {
+	border-color: #b32d2e;
+	color: #b32d2e;
+}
+
+.wp-core-ui .gfxs-mappings .gfxs-remove:hover,
+.wp-core-ui .gfxs-mappings .gfxs-remove:focus {
+	background: #b32d2e;
+	border-color: #b32d2e;
+	color: #fff;
+}
+
+@media screen and (min-width: 783px) {
+	/* The column headers already say what each row number counts. */
+	.gfxs-row-word {
+		clip-path: inset(50%);
+		height: 1px;
+		overflow: hidden;
+		position: absolute;
+		white-space: nowrap;
+		width: 1px;
+	}
+}
+
+/* Below WordPress' own mobile breakpoint each mapping becomes a card. */
+@media screen and (max-width: 782px) {
+	.gfxs-mappings thead {
+		display: none;
+	}
+
+	.gfxs-mappings,
+	.gfxs-mappings tbody,
+	.gfxs-mappings tr,
+	.gfxs-mappings td {
+		display: block;
+	}
+
+	.gfxs-mappings tr {
+		border: 1px solid #dcdcde;
+		margin-bottom: 12px;
+		padding: 12px;
+	}
+
+	.gfxs-mappings td,
+	.rtl .gfxs-mappings td {
+		padding: 0 0 12px;
+	}
+
+	.gfxs-mappings td:last-child {
+		padding-bottom: 0;
+	}
+
+	.gfxs-mappings .gfxs-no-value {
+		display: none;
+	}
+
+	.gfxs-mappings td[data-label]::before {
+		content: attr(data-label);
+		display: block;
+		margin-bottom: 4px;
+	}
+
+	.gfxs-row-label {
+		color: inherit;
+		font-weight: 600;
+	}
+}
+
+/* WordPress draws a white tick, which disappears when high contrast mode
+   replaces the background; let the browser draw the checkbox instead. */
+@media (forced-colors: active) {
+	.gfxs-form input[type="checkbox"] {
+		appearance: auto;
+	}
+
+	.gfxs-form input[type="checkbox"]:checked::before {
+		content: none;
+	}
+}
